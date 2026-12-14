@@ -23,7 +23,7 @@ from schemas import (
 
 origins = [
     "http://localhost:5173",
-    "https://enroute-ai.onrender.com/",
+    "https://enroute-ai.vercel.app/",
 ]
 
 
