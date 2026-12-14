@@ -1,6 +1,6 @@
 # AI Travel Agent: System Design
 
-A **travel-only** conversational agent. Users sign in, describe a trip in natural language, and a **supervisor agent** delegates to specialised **flight** and **hotel** sub-agents. When enough information has been gathered, (**Human in the loop asks the user for more information if there are missing information**) and then the the user is taken to **payment**.
+A **travel-only** conversational agent. Users sign in, describe a trip in natural language, and a **supervisor agent** delegates to specialised **flight** and **hotel** sub-agents. The flight flow asks for missing information, presents offers for user selection, and can place a no-payment Duffel hold. Payment is not integrated.
 
 > It is deliberately *not* a general-purpose chatbot: non-travel queries are turned away.
 
@@ -173,7 +173,7 @@ The original sketch does not name technologies. This is a suggested fit:
 
 LangSmith tracing is disabled by default so the application does not wait for an unreachable tracing endpoint. Set `AI_TRAVEL_LANGSMITH_TRACING=true` to enable tracing when LangSmith is available and configured.
 
-The agents use Groq as the primary provider and retry a request with Gemini when Groq reports a rate limit or quota exhaustion (HTTP 429). Set `GROQ_API_KEY` and either `GOOGLE_API_KEY` or `GEMINI_API_KEY` in the environment. To make Gemini primary instead, set `LLM_PRIMARY_PROVIDER=gemini`.
+The agents use Groq as the primary provider and retry a request with Gemini when Groq reports a rate limit or quota exhaustion, including token-per-minute limits returned as HTTP 413 and standard HTTP 429 responses. Set `GROQ_API_KEY` and either `GOOGLE_API_KEY` or `GEMINI_API_KEY` in the environment (a `.env` file is loaded automatically). To make Gemini primary instead, set `LLM_PRIMARY_PROVIDER=gemini`.
 
 Model defaults can be overridden with `GROQ_SUPERVISOR_MODEL`, `GROQ_FLIGHT_MODEL`, `GROQ_HOTEL_MODEL`, `GEMINI_SUPERVISOR_MODEL`, `GEMINI_FLIGHT_MODEL`, and `GEMINI_HOTEL_MODEL`. `GEMINI_MODEL` overrides all Gemini task models unless a task-specific value is set.
 
@@ -187,6 +187,25 @@ Things the sketch leaves undecided:
 - **JWT details.** Access-token lifetime, refresh tokens and logout or revocation.
 - **Out-of-scope behaviour.** The exact reply for non-travel queries, and how borderline queries are classified.
 - **Supervisor loop.** What counts as "enough information" (dates, origin, destination, passengers, budget) and how many clarifying questions to allow.
-- **Booking safety.** Booking and payment are irreversible, so add an explicit user confirmation step before any booking call.
-- **State.** Where the conversation and trip state live between turns (for example a LangGraph checkpointer in PostgreSQL).
-- **Payment.** Which provider, and what happens on failure or timeout.
+- **Booking safety.** Explicit offer selection authorizes a no-payment hold; payment is not integrated.
+- **Payment.** Which provider to use and what happens on failure or timeout remain undecided.
+
+## Current API and flight-hold workflow
+
+The FastAPI application exposes these endpoints:
+
+| Method and path | Purpose |
+|---|---|
+| `POST /auth/register` | Create an account with name, email, E.164 phone, city, state/province, ISO alpha-2 country code, and password |
+| `POST /auth/login` | Exchange email and password for a 60-minute bearer token |
+| `GET /auth/me` | Return the authenticated user's profile |
+| `POST /travel/chat` | Send a message to the authenticated travel agent |
+
+Send `Authorization: Bearer <access_token>` to `/auth/me` and `/travel/chat`. A travel request accepts `message` and an optional `conversation_id`. When the response status is `needs_input`, send the user's answer with the same `conversation_id`; this resumes the paused LangGraph conversation. The flight flow presents offer IDs, accepts a selected offer ID, and then asks for title, birth date, and gender if needed. Current holds support one adult only (no children or infants). A hold is created without payment.
+
+Configure `DATABASE_URL` for PostgreSQL and `JWT_SECRET_KEY` (at least 32 random bytes), plus the existing model-provider credentials and `DUFFEL_ACCESS_TOKEN` for live flight search/holds. Apply the account migration and start the API with:
+
+```shell
+uv run alembic upgrade head
+uv run ai-travel
+```

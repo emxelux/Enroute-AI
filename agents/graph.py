@@ -1,16 +1,16 @@
-"""
-Main LangGraph workflow - wires together supervisor, flight, hotel, and payment agents.
-"""
-from langgraph.graph import StateGraph, START, END
+"""Main LangGraph workflow for supervisor-led flight search and clarification."""
+from langgraph.graph import StateGraph, START
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.checkpoint.memory import MemorySaver
+from langgraph.types import Command
 
 from state import TravelState
-from agents.supervisor import supervisor_node, classify_travel_query
-from agents.flight_agent import flight_agent_node, flight_tools_node
-from agents.hotel_agent import hotel_agent_node, hotel_tools_node
-from agents.payment_agent import payment_agent_node
-
+from agents.supervisor import supervisor_node
+from agents.flight_agent import (
+    flight_agent_node,
+    flight_hold_node,
+    flight_selection_node,
+)
 
 def create_travel_graph(checkpointer=None):
     """
@@ -24,24 +24,12 @@ def create_travel_graph(checkpointer=None):
     """
     graph = StateGraph(TravelState)
 
-    # Add nodes
     graph.add_node("supervisor", supervisor_node)
     graph.add_node("flight_agent", flight_agent_node)
-    graph.add_node("flight_tools", flight_tools_node)
-    graph.add_node("hotel_agent", hotel_agent_node)
-    graph.add_node("hotel_tools", hotel_tools_node)
-    graph.add_node("payment_agent", payment_agent_node)
+    graph.add_node("flight_selection", flight_selection_node)
+    graph.add_node("flight_hold", flight_hold_node)
 
-    # Add edges
     graph.add_edge(START, "supervisor")
-
-    # Supervisor routes to agents - handled by Command in supervisor_node
-    # Flight agent -> tools -> flight_agent (loop) or supervisor
-    graph.add_edge("flight_tools", "flight_agent")
-    # Hotel agent -> tools -> hotel_agent (loop) or supervisor
-    graph.add_edge("hotel_tools", "hotel_agent")
-    # Payment agent -> END (handled by Command in payment_agent_node)
-
     # Compile with checkpointer
     if checkpointer is None:
         checkpointer = MemorySaver()
@@ -62,9 +50,16 @@ def create_postgres_checkpointer():
 travel_graph = create_travel_graph()
 
 
-def run_travel_agent(user_message: str, thread_id: str = "default", user_id: str = None, user_country: str = "US"):
+def run_travel_agent(
+    user_message: str,
+    thread_id: str = "default23",
+    user_id: str = "user123",
+    user_country: str = "NG",
+    user_profile: dict[str, str] | None = None,
+    graph=None,
+):
     """
-    Run the travel agent with a user message.
+    Start a travel request. Resume a clarification with resume_travel_agent.
 
     Args:
         user_message: User's input
@@ -73,27 +68,54 @@ def run_travel_agent(user_message: str, thread_id: str = "default", user_id: str
         user_country: User's country for currency conversion
 
     Returns:
-        Final state after processing
+        Current state, including ``__interrupt__`` when user clarification is needed.
     """
     from langchain_core.messages import HumanMessage
 
     config = {"configurable": {"thread_id": thread_id}}
+    active_graph = graph or travel_graph
+    snapshot = active_graph.get_state(config)
+    if any(task.interrupts for task in snapshot.tasks):
+        return active_graph.invoke(Command(resume=user_message), config=config)
 
     initial_state = {
         "messages": [HumanMessage(content=user_message)],
         "user_id": user_id,
         "user_country": user_country,
+        "user_profile": user_profile,
+        "needs_flight": False,
+        "flight_origin": None,
+        "flight_destination": None,
+        "flight_departure_date": None,
+        "flight_return_date": None,
+        "flight_cabin_class": None,
+        "flight_adults": 1,
+        "flight_children": 0,
+        "flight_infants": 0,
+        "flight_results": None,
+        "flight_search_complete": False,
+        "extracted_travel_info": None,
+        "flight_selected": None,
+        "flight_order": None,
+        "flight_hold_created": False,
+        "booking_details": None,
+        "booking_confirmed": False,
+        "booking_complete": False,
     }
 
-    result = travel_graph.invoke(initial_state, config=config)
+    result = active_graph.invoke(initial_state, config=config)
     return result
 
 
-if __name__ == "__main__":
-    # Test the graph
-    print("Testing travel agent graph...")
-    result = run_travel_agent("I want to fly from Lagos to Abuja next Friday")
-    print(f"Messages: {result.get('messages', [])}")
-    print(f"Current agent: {result.get('current_agent')}")
-    print(f"Needs flight: {result.get('needs_flight')}")
-    print(f"Flight origin: {result.get('flight_origin')}")
+def resume_travel_agent(
+    user_message: str,
+    thread_id: str = "default23",
+    graph=None,
+):
+    """Resume a paused workflow with the clarification for the same thread."""
+    if not user_message.strip():
+        raise ValueError("A non-empty clarification answer is required.")
+
+    config = {"configurable": {"thread_id": thread_id}}
+    return (graph or travel_graph).invoke(Command(resume=user_message), config=config)
+

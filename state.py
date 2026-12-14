@@ -11,9 +11,7 @@ class TravelState(MessagesState):
     # User context
     user_id: Optional[str] = None
     user_country: Optional[str] = None  # For currency conversion
-
-    # Trip details collected
-    trip_details: Dict[str, Any] = {}
+    user_profile: Optional[Dict[str, str]] = None
 
     # Flight specific
     flight_origin: Optional[str] = None
@@ -21,7 +19,14 @@ class TravelState(MessagesState):
     flight_departure_date: Optional[str] = None
     flight_return_date: Optional[str] = None
     flight_cabin_class: Optional[str] = None
-    flight_passengers: Optional[Dict[str, int]] = None  # {"adults": 2, "children": 1}
+    flight_adults: int = 1
+    flight_children: int = 0
+    flight_infants: int = 0
+    flight_search_complete: bool = False
+    extracted_travel_info: Optional[Dict[str, Any]] = None
+    flight_order: Optional[Dict[str, Any]] = None
+    flight_hold_created: bool = False
+    flight_passengers: Optional[Dict[str, int]] = 1  # {"adults": 2, "children": 1}
     flight_results: Optional[List[Dict]] = None
     flight_selected: Optional[Dict] = None
 
@@ -32,6 +37,12 @@ class TravelState(MessagesState):
     hotel_guests: Optional[int] = None
     hotel_results: Optional[List[Dict]] = None
     hotel_selected: Optional[Dict] = None
+
+    # One adult traveler; booking data is only used after explicit confirmation.
+    booking_details: Optional[Dict[str, Any]] = None
+    booking_confirmed: bool = False
+    booking_complete: bool = False
+    search_errors: Optional[Dict[str, str]] = None
 
     # Workflow control
     current_agent: Optional[str] = None  # "supervisor", "flight", "hotel", "payment"

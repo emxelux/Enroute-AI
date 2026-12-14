@@ -18,7 +18,14 @@ def _airports_by_city() -> dict[str, list[dict]]:
 
 def _coordinates_from_airport_data(city: str) -> dict | None:
     """Use the main airport as a local city-coordinate proxy when available."""
-    candidates = _airports_by_city().get(city.casefold(), [])
+    city_key = city.casefold()
+    candidates = _airports_by_city().get(city_key, [])
+    # Fallback: try fuzzy matching for common misspellings (e.g., "Enegu" -> "Enugu")
+    if not candidates:
+        for key in _airports_by_city().keys():
+            if _fuzzy_city_match(city_key, key):
+                candidates = _airports_by_city()[key]
+                break
     if not candidates:
         return None
 
@@ -37,6 +44,19 @@ def _coordinates_from_airport_data(city: str) -> dict | None:
         "longitude": float(airport["lon"]),
         "display_name": airport.get("name", city),
     }
+
+
+def _fuzzy_city_match(city1: str, city2: str) -> bool:
+    """Check if two city names are likely the same (handles typos like Enegu/Enugu)."""
+    if city1 == city2:
+        return True
+    # Simple edit distance for short names
+    if abs(len(city1) - len(city2)) <= 2:
+        # Check if they share most characters in order
+        matches = sum(c1 == c2 for c1, c2 in zip(city1, city2))
+        if matches >= min(len(city1), len(city2)) - 1:
+            return True
+    return False
 
 
 def get_city_coordinates(city: str):

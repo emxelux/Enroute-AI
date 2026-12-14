@@ -1,116 +1,172 @@
-# main.py
-import atexit
-import argparse
-from langchain_core.messages import HumanMessage, AIMessage, ToolMessage
-from agents.graph import create_travel_graph, create_postgres_checkpointer
+from contextlib import asynccontextmanager
+from uuid import uuid4
 
-travel_graph = None
-_postgres_context = None
-_postgres_entered = False
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, status
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from agents.graph import create_travel_graph, run_travel_agent
+from auth import create_access_token, get_current_user, hash_password, verify_password
+from database import get_checkpointer_url, get_db
+from models import User
+from schemas import (
+    LoginRequest,
+    RegisterRequest,
+    TokenResponse,
+    TravelChatRequest,
+    TravelChatResponse,
+    UserResponse,
+)
 
 
-def _close_postgres_checkpointer():
-    global _postgres_context, _postgres_entered
-    if _postgres_context is not None and _postgres_entered:
-        _postgres_context.__exit__(None, None, None)
-    _postgres_context = None
-    _postgres_entered = False
+auth_router = APIRouter(prefix="/auth", tags=["authentication"])
+travel_router = APIRouter(prefix="/travel", tags=["travel"])
 
-def get_graph():
-    global travel_graph, _postgres_context, _postgres_entered
-    if travel_graph is not None:
-        return travel_graph
-    
+
+@auth_router.post(
+    "/register",
+    response_model=UserResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def register_user(payload: RegisterRequest, db: Session = Depends(get_db)):
+    email = str(payload.email).casefold()
+    existing_user = db.scalar(select(User).where(User.email == email))
+    if existing_user is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An account with this email already exists.",
+        )
+
+    user = User(
+        given_name=payload.given_name,
+        family_name=payload.family_name,
+        email=email,
+        phone=payload.phone,
+        city=payload.city,
+        state_province=payload.state_province,
+        country=payload.country,
+        password_hash=hash_password(payload.password.get_secret_value()),
+    )
+    db.add(user)
     try:
-        # from_conn_string() returns a context manager; keep it open for the
-        # lifetime of the compiled graph and close it during interpreter exit.
-        _postgres_context = create_postgres_checkpointer()
-        checkpointer = _postgres_context.__enter__()
-        _postgres_entered = True
-        checkpointer.setup()
-        travel_graph = create_travel_graph(checkpointer)
-        atexit.register(_close_postgres_checkpointer)
-        print("✅ Using PostgreSQL checkpointer")
-    except Exception as e:
-        _close_postgres_checkpointer()
-        print(f"⚠️ PostgreSQL unavailable ({e}); using in-memory checkpoints")
-        travel_graph = create_travel_graph()
-    
-    return travel_graph
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An account with this email already exists.",
+        ) from None
+    db.refresh(user)
+    return user
 
-def run_chat(message: str, thread_id: str = "default", user_country: str = "US"):
-    graph = get_graph()
-    
-    initial_state = {
-        "messages": [HumanMessage(content=message)],
-        "user_id": "cli_user",
-        "user_country": user_country,
+
+@auth_router.post("/login", response_model=TokenResponse)
+def login_user(payload: LoginRequest, db: Session = Depends(get_db)):
+    email = str(payload.email).casefold()
+    user = db.scalar(select(User).where(User.email == email))
+    if user is None or not verify_password(
+        payload.password.get_secret_value(),
+        user.password_hash,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid email or password.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return TokenResponse(access_token=create_access_token(user.id))
+
+
+@auth_router.get("/me", response_model=UserResponse)
+def get_my_profile(current_user: User = Depends(get_current_user)):
+    return current_user
+
+
+@travel_router.post("/chat", response_model=TravelChatResponse)
+def travel_chat(
+    payload: TravelChatRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+):
+    conversation_id = payload.conversation_id or uuid4()
+    thread_id = f"user:{current_user.id}:conversation:{conversation_id}"
+    user_profile = {
+        "given_name": current_user.given_name,
+        "family_name": current_user.family_name,
+        "email": current_user.email,
+        "phone": current_user.phone,
+        "city": current_user.city,
+        "state_province": current_user.state_province,
+        "country": current_user.country,
     }
 
-    config = {"configurable": {"thread_id": thread_id}}
-    
-    result = graph.invoke(initial_state, config=config)
-    
-    # Get the last user-facing AI message (not an internal tool response).
+    result = run_travel_agent(
+        payload.message,
+        thread_id=thread_id,
+        user_id=current_user.id,
+        user_country=current_user.country,
+        user_profile=user_profile,
+        graph=request.app.state.travel_graph,
+    )
+    pending_interrupts = result.get("__interrupt__", [])
+    interrupt_value = pending_interrupts[0].value if pending_interrupts else None
     messages = result.get("messages", [])
-    tool_messages = [msg for msg in messages if isinstance(msg, ToolMessage)]
-    last_ai_msg = ""
-    for msg in reversed(messages):
-        if isinstance(msg, AIMessage):
-            last_ai_msg = msg.content
-            break
-            
-    print(f"\n--- Agent: {result.get('current_agent')} ---")
-    print(last_ai_msg)
-    # print("\n--- State ---")
-    # print(f"trip_complete: {bool(result.get('trip_complete'))}")
-    # print(f"flight_selected: {result.get('flight_selected') is not None}")
-    # print(f"hotel_selected: {result.get('hotel_selected') is not None}")
-    flight_options_found = result.get("flight_results") is not None or any(
-        msg.name == "search_flight" for msg in tool_messages
+    latest_assistant_message = next(
+        (
+            message.content
+            for message in reversed(messages)
+            if getattr(message, "type", None) == "ai"
+        ),
+        None,
     )
-    hotel_options_found = result.get("hotel_results") is not None or any(
-        msg.name == "search_hotels" for msg in tool_messages
+    if not isinstance(latest_assistant_message, (str, type(None))):
+        latest_assistant_message = str(latest_assistant_message)
+
+    flight_results = result.get("flight_results")
+    flight_options = None
+    if flight_results is not None:
+        flight_options = [
+            {key: value for key, value in offer.items() if key != "passengers"}
+            for offer in flight_results
+        ]
+
+    if interrupt_value is not None:
+        response_status = "needs_input"
+    elif result.get("flight_hold_created"):
+        response_status = "hold_created"
+    else:
+        response_status = "completed"
+
+    return TravelChatResponse(
+        conversation_id=conversation_id,
+        status=response_status,
+        message=latest_assistant_message,
+        interrupt=interrupt_value,
+        flight_options=flight_options,
+        flight_order=result.get("flight_order"),
+        flight_hold_created=bool(result.get("flight_hold_created")),
     )
-    print(f"flight_options_found: {flight_options_found}")
-    print(f"hotel_options_found: {hotel_options_found}")
-    print(f"trip_details: {result.get('trip_details')}")
-
-    return result
 
 
-def run_interactive_chat(thread_id: str = "default", user_country: str = "US"):
-    """Keep accepting human responses on the same checkpointed conversation."""
-    print("TripMate CLI - Type 'exit' or press Ctrl+C to quit")
-    while True:
-        try:
-            message = input("\nYou: ").strip()
-            if not message:
-                continue
-            if message.lower() in {"exit", "quit"}:
-                print("Bye!")
-                return
-            run_chat(message, thread_id=thread_id, user_country=user_country)
-        except (KeyboardInterrupt, EOFError):
-            print("\nBye!")
+def create_app(graph_override=None) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        if graph_override is not None:
+            app.state.travel_graph = graph_override
+            yield
             return
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="TripMate CLI")
-    parser.add_argument("message", nargs="?", help="Your travel request e.g. 'I want to go to Paris'")
-    parser.add_argument("--thread-id", default="default", help="Conversation thread ID to keep memory")
-    parser.add_argument("--country", default="US", help="User country for currency")
-    parser.add_argument(
-        "--once",
-        action="store_true",
-        help="Process the supplied message and exit without prompting for follow-ups",
-    )
+        from langgraph.checkpoint.postgres import PostgresSaver
 
-    args = parser.parse_args()
+        with PostgresSaver.from_conn_string(get_checkpointer_url()) as checkpointer:
+            checkpointer.setup()
+            app.state.travel_graph = create_travel_graph(checkpointer)
+            yield
 
-    if not args.message:
-        run_interactive_chat(thread_id=args.thread_id, user_country=args.country)
-    else:
-        run_chat(args.message, thread_id=args.thread_id, user_country=args.country)
-        if not args.once:
-            run_interactive_chat(thread_id=args.thread_id, user_country=args.country)
+    app = FastAPI(title="Enroute AI", lifespan=lifespan)
+    app.include_router(auth_router)
+    app.include_router(travel_router)
+    return app
+
+
+app = create_app()

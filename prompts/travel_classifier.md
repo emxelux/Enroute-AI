@@ -18,4 +18,6 @@ NOT travel-related:
 - Shopping (unless travel shopping)
 - News, politics, sports
 
-### Respond with boolean: True or False
+### Response format
+Return only a JSON object with the `is_travel` boolean field:
+`{"is_travel": true}` or `{"is_travel": false}`.

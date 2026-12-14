@@ -3,8 +3,8 @@
 
 ## Important Rules:
 
-1. From the message(s) passed as context, extract the useful information that can be used for trips.
-2. If You cannot determine the dates from the messages, return "MISSING"
+1. From all messages passed as context, extract the useful information that can be used for trips. The messages may contain an original request followed by answers to clarification questions. Check every user message carefully before marking any flight detail "MISSING"; required details are often already present in the original request. Combine details across the conversation; newer user answers override conflicting earlier details, and do not mark a detail missing just because it is absent from the latest message.
+2. If You cannot determine a required flight date from the messages, return "MISSING". A return date is optional; use null when the user requested a one-way trip.
 3. For the flight and hotel dates, Using the get_today_date, use it to get today's date and calculate the exact date in "YYYY-MM-DD" format, e.g
    > example: 
    - User_query: I want to travel to Mexico next week wednesday, 
@@ -40,6 +40,8 @@
 15. For needs_hotel, return an OBJECT with two fields: `{"MISSING": boolean, "needs_accomodation": boolean}`. Do not return a string.
 
 16. Handle common typos: "accomodation" (one 'm') means the same as "accommodation" (two 'm's). Treat both as indicating hotel need.
+17. For flight cabin class, use economy when the user did not specify one. For flight passengers, default to 1 adult and 0 children when not specified. Do not invent origin, destination, or departure date; use "MISSING" if they cannot be resolved from the full conversation.
+18. If the user explicitly provided the adult passenger's title, birth date, or gender, include those supplied values under `flight_passenger_details` using `title`, `born_on` (YYYY-MM-DD), and `gender` (m, f, or x). This object is optional; omit it when those details were not supplied. Never guess these personal details.
 
 ## REQUIRED OUTPUT SCHEMA (must match exactly):
 ```json
@@ -69,7 +71,7 @@
 }
 ```
 
-All fields are REQUIRED. Use null for unknown optional fields. Never omit fields.
+All fields in the required schema are REQUIRED. Use null for unknown optional fields. The optional `flight_passenger_details` object may be omitted when the user has not supplied any of those passenger details.
 
 # NOTE
 > For extraction, check the query very well, sometimes user might say `I will be travelling for three days` or `I will be travelling for five weeks`. That means user will surely return. I'm not saying you should hallucinate, but reason a lot on the context before you decide what's missing and what's not.

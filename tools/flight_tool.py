@@ -76,7 +76,7 @@ def search_flight(
     departure_date: str,
     return_date: str | None = None,
     no_of_adult: int = 1,
-    no_of_children:int | None = 0,
+    no_of_children:int = 0,
     ):
     """
     Search for available flight in real-time.
@@ -89,10 +89,13 @@ def search_flight(
     no_of_adult:int= number of adults,
     no_of_children:int = number of children
     """
-    if no_of_adult < 0 or no_of_children < 0:
+    print(no_of_adult, no_of_children)
+    if (no_of_adult < int(0)) or (no_of_children < int(0)):
         raise ValueError("Passenger counts cannot be negative")
-    if no_of_adult + no_of_children == 0:
+    if (no_of_adult == int(0)) and (no_of_children == int(0)):
         raise ValueError("At least one passenger is required")
+
+    print(f"DEBUG: departure_date={departure_date}, return_date={return_date}, origin={origin_airport}, dest={destination_airport}")
 
     client = Duffel()
     slices = [{
@@ -132,7 +135,7 @@ def search_flight(
 
 # ans = search_flight(origin_airport = "ABV", 
 # destination_airport="MAN", 
-# cabin_class="business", departure_date="2026-10-31")
+# cabin_class="business", departure_date="2026-12-31")
 
 # if ans:
 #     import json
@@ -230,33 +233,3 @@ def build_passenger_for_booking(
         passenger["loyalty_programme_accounts"] = passenger_details["loyalty_programme_accounts"]
 
     return passenger
-
-# @tool
-def build_payment(
-    payment_type: str,
-    amount: str,
-    currency: str,
-    three_d_secure_session_id: str | None = None,
-) -> dict:
-    """
-    Build a payment object for Duffel order creation.
-
-    Args:
-        payment_type: "balance" | "card" | "arc_bsp_cash"
-        amount: Amount as string (e.g., "30.20")
-        currency: ISO 4217 currency code (e.g., "GBP")
-        three_d_secure_session_id: Required for card payments
-
-    Returns:
-        Payment dict formatted for Duffel API v2
-    """
-    payment = {
-        "type": payment_type,
-        "amount": amount,
-        "currency": currency,
-    }
-
-    if payment_type == "card" and three_d_secure_session_id:
-        payment["three_d_secure_session_id"] = three_d_secure_session_id
-
-    return payment

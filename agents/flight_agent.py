@@ -2,109 +2,377 @@
 Flight Sub-Agent - Handles flight search, selection, and booking.
 """
 from datetime import date
-from typing import Literal
-from langchain_core.messages import SystemMessage, HumanMessage, AIMessage, ToolMessage
-from langgraph.types import Command
-from langgraph.prebuilt import ToolNode
+import json
+import re
+from collections.abc import Mapping
 
+from langchain_core.messages import HumanMessage, AIMessage
+from langgraph.types import Command, interrupt
 from state import TravelState
-from llm.flight_llm import flight_llm
-from tools.flight_tool import search_flight
-from tools.currency_tool import convert_currency, convert_detected_currencies
+from tools.flight_tool import (
+    build_passenger_for_booking,
+    book_flight,
+    search_flight,
+)
 
 
-# Tools available to flight agent
-flight_tools = [search_flight, convert_currency, convert_detected_currencies]
-flight_tool_node = ToolNode(flight_tools)
+with open("prompts/flight_agent_prompt.md", "r") as f:
+    FLIGHT_AGENT_PROMPT = f.read()
 
-# Bind tools to LLM
-flight_llm_with_tools = flight_llm.bind_tools(flight_tools)
-
-
-FLIGHT_AGENT_PROMPT = """You are the Flight Sub-Agent. Help users find and book flights.
-
-Your capabilities:
-1. Search for flights using the search_flight tool
-2. Convert prices to user's currency using convert_currency
-3. Present options clearly with all relevant details
-
-Required information for search:
-- origin_airport: 3-letter IATA code (e.g., "LOS", "JFK", "LHR")
-- destination_airport: 3-letter IATA code
-- departure_date: YYYY-MM-DD format
-- cabin_class: economy, premium_economy, business, or first
-- no_of_adult: number of adults (optional)
-- no_of_children: number of children (optional)
-
-If user provides city names instead of airport codes, ask for clarification or use common airports.
-
-If the user gives a relative date, resolve it using today's date: {today}.
-If only a country is given as the destination, search its capital city and
-state that assumption clearly. Default to one adult and economy when omitted.
-Search for options when the route and date are available. Never place a booking
-or charge the user; present options and ask the user to select one.
-
-When presenting results:
-- Show airline, departure/arrival times, duration, price
-- Convert price to user's currency if known (from state.user_country)
-- Ask user to select a flight by providing the offer ID or details
-
-After user selects a flight, store the selection in state.flight_selected and return to supervisor."""
-
-
-def flight_agent_node(state: TravelState) -> Command[Literal["flight_tools", "hotel_agent", "__end__"]]:
+def extract_flight_info_from_state(state: TravelState):
     """
-    Flight agent node - processes flight-related queries.
+    Extracts flight information from the state object.
+    Returns a dictionary with flight details.
     """
-    messages = state.get("messages", [])
-    user_country = state.get("user_country", "US")
+    return {
+        **(state.get("extracted_travel_info") or {}),
+        "flight_origin": state.get("flight_origin"),
+        "flight_destination": state.get("flight_destination"),
+        "flight_departure_date": state.get("flight_departure_date"),
+        "flight_return_date": state.get("flight_return_date"),
+        "flight_cabin_class": state.get("flight_cabin_class"),
+        "flight_adults": state.get("flight_adults", 1),
+        "flight_children": state.get("flight_children", 0),
+    }
 
-    # Add system prompt with context
-    system_msg = SystemMessage(content=(
-        FLIGHT_AGENT_PROMPT.format(today=date.today().isoformat())
-        + f"\n\nUser's country: {user_country}"
-    ))
 
-    # Prepare messages for LLM
-    llm_messages = [system_msg] + messages
+def _missing_required_flight_fields(state: TravelState) -> list[str]:
+    missing = []
 
-    # Invoke LLM with tools
-    response = flight_llm_with_tools.invoke(llm_messages)
+    for field in ("flight_origin", "flight_destination"):
+        value = state.get(field)
+        if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z]{3}", value.strip()):
+            missing.append(field)
 
-    # Check if LLM wants to use tools
-    if response.tool_calls:
+    departure_date = state.get("flight_departure_date")
+    if not isinstance(departure_date, str) or not re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}", departure_date.strip()
+    ):
+        missing.append("flight_departure_date")
+    else:
+        try:
+            date.fromisoformat(departure_date.strip())
+        except ValueError:
+            missing.append("flight_departure_date")
+
+    return missing
+
+
+def _display_flight_options(flight_results: list[dict]) -> list[dict]:
+    return [
+        {key: value for key, value in offer.items() if key != "passengers"}
+        for offer in flight_results
+    ]
+
+
+def _find_selected_offer(selection: str, flight_results: list[dict]) -> dict | None:
+    selection = selection.strip()
+    exact_matches = [
+        offer
+        for offer in flight_results
+        if offer.get("offer_id") == selection
+    ]
+    if len(exact_matches) == 1:
+        return exact_matches[0]
+
+    mentioned_matches = [
+        offer
+        for offer in flight_results
+        if isinstance(offer.get("offer_id"), str)
+        and offer["offer_id"] in selection
+    ]
+    return mentioned_matches[0] if len(mentioned_matches) == 1 else None
+
+
+def _parse_passenger_details(answer: object) -> dict[str, str]:
+    if isinstance(answer, Mapping):
+        values = dict(answer)
+    elif isinstance(answer, str):
+        try:
+            decoded = json.loads(answer)
+        except json.JSONDecodeError:
+            decoded = None
+        if isinstance(decoded, dict):
+            values = decoded
+        else:
+            values = {}
+            for part in re.split(r"[\n,;]+", answer):
+                key, separator, value = part.partition(":")
+                if separator:
+                    values[key.strip().casefold()] = value.strip()
+    else:
+        return {}
+
+    title = values.get("title")
+    born_on = (
+        values.get("born_on")
+        or values.get("date_of_birth")
+        or values.get("dob")
+    )
+    gender = values.get("gender")
+    parsed = {}
+    if isinstance(title, str):
+        parsed["title"] = title.strip().casefold()
+    if isinstance(born_on, str):
+        parsed["born_on"] = born_on.strip()
+    if isinstance(gender, str):
+        parsed["gender"] = gender.strip().casefold()
+    return parsed
+
+
+def _invalid_passenger_detail_fields(details: dict) -> list[str]:
+    invalid = []
+    title = details.get("title")
+    if title not in {"mr", "mrs", "ms", "miss", "mstr"}:
+        invalid.append("title")
+
+    born_on = details.get("born_on")
+    if isinstance(born_on, str):
+        try:
+            parsed_date = date.fromisoformat(born_on)
+        except ValueError:
+            invalid.append("born_on")
+        else:
+            if parsed_date >= date.today():
+                invalid.append("born_on")
+    else:
+        invalid.append("born_on")
+
+    if details.get("gender") not in {"m", "f", "x"}:
+        invalid.append("gender")
+    return invalid
+
+
+def _order_summary(order: dict) -> dict:
+    order_data = order.get("data")
+    if isinstance(order_data, dict):
+        order = order_data
+    order_id = order.get("id")
+    if not order_id:
+        raise ValueError("Duffel returned a hold order without an order ID.")
+    keys = (
+        "id",
+        "booking_reference",
+        "type",
+        "status",
+        "expires_at",
+        "total_amount",
+        "total_currency",
+    )
+    return {key: order[key] for key in keys if key in order}
+
+
+def flight_agent_node(state: TravelState):
+    if not state.get("needs_flight"):
+        return Command(goto="__end__")
+    missing_fields = _missing_required_flight_fields(state)
+    if missing_fields:
+        labels = {
+            "flight_origin": "origin airport or city",
+            "flight_destination": "destination airport or city",
+            "flight_departure_date": "departure date",
+        }
+        question = (
+            "Before I can search for flights, please provide "
+            + ", ".join(labels[field] for field in missing_fields)
+            + "."
+        )
+        answer = interrupt({
+            "type": "flight_search_details",
+            "question": question,
+            "missing_fields": missing_fields,
+        })
+        if not isinstance(answer, str) or not answer.strip():
+            raise ValueError("A non-empty text answer is required to continue flight search.")
         return Command(
-            goto="flight_tools",
-            update={"messages": [response]}
+            goto="supervisor",
+            update={
+                "messages": [
+                    AIMessage(content=question),
+                    HumanMessage(content=answer.strip()),
+                ]
+            },
         )
 
-    # No tool calls - check if flight was selected
-    if _is_flight_selected(response.content, state):
+    if (
+        state.get("flight_adults") != 1
+        or state.get("flight_children") != 0
+        or state.get("flight_infants", 0) != 0
+    ):
         return Command(
-            goto="hotel_agent" if state.get("needs_hotel") else "__end__",
-            update={"messages": [response], "current_agent": "flight_agent"}
+            goto="__end__",
+            update={"messages": [AIMessage(
+                content="Flight holds currently support one adult and no children or infants."
+            )]},
         )
 
-    # Finish this turn after giving options or requesting missing details.
-    # Returning to the supervisor here would route back to this agent forever.
+    origin = state.get("flight_origin")
+    destination = state.get("flight_destination")
+    departure_date = state.get("flight_departure_date")
+    if not all(isinstance(value, str) for value in (origin, destination, departure_date)):
+        raise ValueError("Flight route and departure date were not validated.")
+
+    flight_results = search_flight(
+        origin_airport=origin.strip().upper(),
+        destination_airport=destination.strip().upper(),
+        cabin_class=state.get("flight_cabin_class") or "economy",
+        departure_date=departure_date.strip(),
+        return_date=state.get("flight_return_date"),
+        no_of_adult=state.get("flight_adults", 1),
+        no_of_children=state.get("flight_children", 0),
+    )
+    if not flight_results:
+        return Command(
+            goto="__end__",
+            update={
+                "flight_results": [],
+                "flight_search_complete": True,
+                "messages": [AIMessage(content="No flight options were found for that trip.")],
+            },
+        )
     return Command(
-        goto="hotel_agent" if state.get("needs_hotel") else "__end__",
-        update={"messages": [response], "current_agent": "flight_agent"}
+        goto="flight_selection",
+        update={
+            "flight_results": flight_results,
+            "flight_search_complete": True,
+            "messages": [
+                AIMessage(content=f"Found {len(flight_results)} flight options.")
+            ],
+        },
     )
 
 
-def flight_tools_node(state: TravelState) -> Command[Literal["flight_agent"]]:
-    """
-    Execute flight tools and return to flight agent.
-    """
-    result = flight_tool_node.invoke(state)
+def flight_selection_node(state: TravelState):
+    flight_results = state.get("flight_results") or []
+    if not flight_results:
+        return Command(goto="__end__")
+
+    question = "Reply with the offer ID of the flight you want to hold."
+    answer = interrupt({
+        "type": "flight_offer_selection",
+        "question": question,
+        "options": _display_flight_options(flight_results),
+    })
+    if not isinstance(answer, str) or not answer.strip():
+        raise ValueError("A non-empty offer ID is required to select a flight.")
+
+    selected_offer = _find_selected_offer(answer, flight_results)
+    if selected_offer is None:
+        return Command(
+            goto="flight_selection",
+            update={
+                "messages": [
+                    AIMessage(content="I couldn't match that to an offer ID. Please choose one of the listed IDs."),
+                    HumanMessage(content=answer.strip()),
+                ]
+            },
+        )
+
+    offer_passengers = selected_offer.get("passengers")
+    if (
+        not isinstance(offer_passengers, list)
+        or len(offer_passengers) != 1
+        or offer_passengers[0].get("type") != "adult"
+        or not offer_passengers[0].get("id")
+    ):
+        return Command(
+            goto="__end__",
+            update={"messages": [AIMessage(
+                content="This offer does not contain exactly one adult passenger, so I cannot place the hold."
+            )]},
+        )
+
     return Command(
-        goto="flight_agent",
-        update=result
+        goto="flight_hold",
+        update={
+            "flight_selected": selected_offer,
+            "messages": [
+                AIMessage(content="Flight selected. I need a few traveler details before placing the hold."),
+                HumanMessage(content=f"Selected offer ID: {selected_offer['offer_id']}"),
+            ],
+        },
     )
 
-def _is_flight_selected(response_text: str, state: TravelState) -> bool:
-    """Check if user selected a flight in their response."""
-    # Simple heuristic - in production, use structured output
-    flight_selected = state.get("flight_selected")
-    return flight_selected is not None
+
+def flight_hold_node(state: TravelState):
+    selected_offer = state.get("flight_selected")
+    if not selected_offer:
+        return Command(
+            goto="__end__",
+            update={"messages": [AIMessage(content="Select a flight before requesting a hold.") ]},
+        )
+
+    profile = state.get("user_profile") or {}
+    required_profile_fields = ("given_name", "family_name", "email", "phone")
+    if any(not profile.get(field) for field in required_profile_fields):
+        return Command(
+            goto="__end__",
+            update={"messages": [AIMessage(
+                content="Your account is missing passenger contact details required for the hold."
+            )]},
+        )
+
+    details = dict(state.get("booking_details") or {})
+    invalid_fields = _invalid_passenger_detail_fields(details)
+    if invalid_fields:
+        answer = interrupt({
+            "type": "flight_passenger_details",
+            "question": (
+                "To hold this flight, provide the adult passenger's title, birth date "
+                "(YYYY-MM-DD), and gender (m, f, or x). Use labeled fields, for example: "
+                "`title: ms; born_on: 1990-01-31; gender: f`."
+            ),
+            "missing_fields": invalid_fields,
+        })
+        details.update(_parse_passenger_details(answer))
+        invalid_fields = _invalid_passenger_detail_fields(details)
+        if invalid_fields:
+            return Command(
+                goto="flight_hold",
+                update={
+                    "booking_details": details,
+                    "messages": [AIMessage(
+                        content="Those passenger details were incomplete or invalid. Please provide all required fields in the requested format."
+                    )],
+                },
+            )
+
+    offer_passengers = selected_offer.get("passengers")
+    if not isinstance(offer_passengers, list) or len(offer_passengers) != 1:
+        raise ValueError("The selected flight does not contain exactly one passenger.")
+
+    passenger_details = {
+        **details,
+        "given_name": profile["given_name"],
+        "family_name": profile["family_name"],
+        "email": profile["email"],
+        "phone_number": profile["phone"],
+    }
+    passenger = build_passenger_for_booking(
+        offer_passengers[0],
+        passenger_details,
+    )
+    order = book_flight(
+        offer_id=selected_offer["offer_id"],
+        passengers=[passenger],
+        hold=True,
+    )
+    summary = _order_summary(order)
+    return Command(
+        goto="__end__",
+        update={
+            "flight_order": summary,
+            "flight_hold_created": True,
+            "booking_confirmed": True,
+            "booking_complete": False,
+            "booking_details": None,
+            "extracted_travel_info": None,
+            "user_profile": None,
+            "messages": [AIMessage(
+                content=(
+                    "The flight has been placed on hold without payment. "
+                    f"Duffel order ID: {summary['id']}."
+                )
+            )],
+        },
+    )
