@@ -2,6 +2,7 @@ from contextlib import asynccontextmanager
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, status
+from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -18,6 +19,13 @@ from schemas import (
     TravelChatResponse,
     UserResponse,
 )
+
+
+origins = [
+    "http://localhost:5173",
+    "https://enroute-ai.onrender.com/",
+]
+
 
 
 auth_router = APIRouter(prefix="/auth", tags=["authentication"])
@@ -166,6 +174,14 @@ def create_app(graph_override=None) -> FastAPI:
     app = FastAPI(title="Enroute AI", lifespan=lifespan)
     app.include_router(auth_router)
     app.include_router(travel_router)
+    app.add_middleware(
+    CORSMiddleware,
+    allow_origins=origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
     return app
 
 
