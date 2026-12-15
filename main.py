@@ -6,6 +6,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from dotenv import load_dotenv
+from contextlib import asynccontextmanager
+
+import os
+from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
+from langgraph.checkpoint.postgres import PostgresSaver
 
 from agents.graph import create_travel_graph, run_travel_agent
 from auth import create_access_token, get_current_user, hash_password, verify_password
@@ -26,6 +33,7 @@ origins = [
     "https://enroute-ai.vercel.app",
 ]
 
+DATABASE_URL = os.getenv("DATABASE_URL")
 
 
 auth_router = APIRouter(prefix="/auth", tags=["authentication"])
@@ -159,17 +167,34 @@ def travel_chat(
 def create_app(graph_override=None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        if graph_override is not None:
-            app.state.travel_graph = graph_override
-            yield
-            return
+        pool = ConnectionPool(
+            conninfo=DATABASE_URL,
+            min_size=1,
+            max_size=5,
+            max_idle=300,
+            max_lifetime=1800,
+            kwargs={
+                "autocommit": True,
+                "prepare_threshold": 0,
+                "row_factory": dict_row,
+            },
+            open=False,
+        )
 
-        from langgraph.checkpoint.postgres import PostgresSaver
+        pool.open(wait=True)
 
-        with PostgresSaver.from_conn_string(get_checkpointer_url()) as checkpointer:
+        try:
+            checkpointer = PostgresSaver(pool)
             checkpointer.setup()
-            app.state.travel_graph = create_travel_graph(checkpointer)
+
+            app.state.travel_graph = create_travel_graph(
+                checkpointer=checkpointer
+            )
+
             yield
+
+        finally:
+            pool.close()
 
     app = FastAPI(title="Enroute AI", lifespan=lifespan)
     app.include_router(auth_router)
