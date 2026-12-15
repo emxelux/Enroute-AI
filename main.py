@@ -28,10 +28,6 @@ from schemas import (
 )
 
 
-origins = [
-    "http://localhost:5173",
-    "https://enroute-ai.vercel.app",
-]
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 
@@ -201,7 +197,7 @@ def create_app(graph_override=None) -> FastAPI:
     app.include_router(travel_router)
     app.add_middleware(
     CORSMiddleware,
-    allow_origins=origins,
+    allow_origins={"*"},
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
