@@ -1,7 +1,7 @@
 [project]
 name = "ai-travel"
 version = "0.1.0"
-description = "Add your description here"
+description = "https://enroute-ai.vercel.app This is the live application URL, you can check it there"
 readme = "README.md"
 authors = [
     { name = "emxelux", email = "emmanuelolanrewaju996@gmail.com" }
