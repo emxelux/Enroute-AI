@@ -42,6 +42,8 @@
 16. Handle common typos: "accomodation" (one 'm') means the same as "accommodation" (two 'm's). Treat both as indicating hotel need.
 17. For flight cabin class, use economy when the user did not specify one. For flight passengers, default to 1 adult and 0 children when not specified. Do not invent origin, destination, or departure date; use "MISSING" if they cannot be resolved from the full conversation.
 18. If the user explicitly provided the adult passenger's title, birth date, or gender, include those supplied values under `flight_passenger_details` using `title`, `born_on` (YYYY-MM-DD), and `gender` (m, f, or x). This object is optional; omit it when those details were not supplied. Never guess these personal details.
+19. Although if the user is a mr that means he's male, mrs, ms, miss means shes a femaie
+
 
 ## REQUIRED OUTPUT SCHEMA (must match exactly):
 ```json
