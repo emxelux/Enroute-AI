@@ -10,6 +10,9 @@ if duffel_access_token:
 from Duffel.duffelpy import Duffel
 
 
+SUPPLIER_TIMEOUT_MS = 30_000
+
+
 def _compact_offer(offer: dict, offer_request_passengers: list[dict] | None = None) -> dict:
     """Keep only the offer and itinerary details needed for selection/booking."""
     slices = []
@@ -115,22 +118,22 @@ def search_flight(
         slices=slices,
         cabin_class=cabin_class,
         passengers=passengers,
+        supplier_timeout=SUPPLIER_TIMEOUT_MS,
     )
-
+    
     # Extract passenger IDs from the offer request for later booking
     offer_request_passengers = offer_request.get("passengers", [])
 
     relevant_flights = [
         offer
         for offer in offer_request.get("offers", [])
-        if offer.get("slices")
-        and offer["slices"][0].get("origin", {}).get("iata_code") == origin_airport
-        and offer["slices"][0].get("destination", {}).get("iata_code") == destination_airport
+        # if offer.get("slices")
+        # and offer["slices"][0].get("origin", {}).get("iata_code") == origin_airport
+        # and offer["slices"][0].get("destination", {}).get("iata_code") == destination_airport
     ]
     relevant_flights.sort(
         key=lambda offer: float(offer.get("total_amount") or "inf")
     )
-
     return [_compact_offer(offer, offer_request_passengers) for offer in relevant_flights[:5]]
 
 # ans = search_flight(origin_airport = "ABV", 
@@ -233,3 +236,5 @@ def build_passenger_for_booking(
         passenger["loyalty_programme_accounts"] = passenger_details["loyalty_programme_accounts"]
 
     return passenger
+
+

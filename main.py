@@ -7,14 +7,17 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from dotenv import load_dotenv
-from contextlib import asynccontextmanager
 
 import os
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 from langgraph.checkpoint.postgres import PostgresSaver
 
-from agents.graph import create_travel_graph, run_travel_agent
+from agents.graph import (
+    CheckpointUnavailableError,
+    create_travel_graph,
+    run_travel_agent,
+)
 from auth import create_access_token, get_current_user, hash_password, verify_password
 from database import get_checkpointer_url, get_db
 from models import User
@@ -112,14 +115,20 @@ def travel_chat(
         "country": current_user.country,
     }
 
-    result = run_travel_agent(
-        payload.message,
-        thread_id=thread_id,
-        user_id=current_user.id,
-        user_country=current_user.country,
-        user_profile=user_profile,
-        graph=request.app.state.travel_graph,
-    )
+    try:
+        result = run_travel_agent(
+            payload.message,
+            thread_id=thread_id,
+            user_id=current_user.id,
+            user_country=current_user.country,
+            user_profile=user_profile,
+            graph=request.app.state.travel_graph,
+        )
+    except CheckpointUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Conversation storage is temporarily unavailable. Please try again.",
+        ) from exc
     pending_interrupts = result.get("__interrupt__", [])
     interrupt_value = pending_interrupts[0].value if pending_interrupts else None
     messages = result.get("messages", [])
@@ -165,10 +174,11 @@ def create_app(graph_override=None) -> FastAPI:
     async def lifespan(app: FastAPI):
         pool = ConnectionPool(
             conninfo=DATABASE_URL,
-            min_size=1,
+            min_size=0,
             max_size=5,
-            max_idle=300,
+            max_idle=600,
             max_lifetime=1800,
+            check=ConnectionPool.check_connection,
             kwargs={
                 "autocommit": True,
                 "prepare_threshold": 0,

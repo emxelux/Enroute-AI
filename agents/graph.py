@@ -1,8 +1,13 @@
 """Main LangGraph workflow for supervisor-led flight search and clarification."""
+import logging
+import time
+
 from langgraph.graph import StateGraph, START
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
+from psycopg import OperationalError
+from psycopg_pool import PoolTimeout
 
 from state import TravelState
 from agents.supervisor import supervisor_node
@@ -11,6 +16,33 @@ from agents.flight_agent import (
     flight_hold_node,
     flight_selection_node,
 )
+
+logger = logging.getLogger(__name__)
+
+
+class CheckpointUnavailableError(RuntimeError):
+    """Raised when the checkpoint store remains unavailable after a safe retry."""
+
+
+def _read_checkpoint_state(active_graph, config):
+    try:
+        return active_graph.get_state(config)
+    except (OperationalError, PoolTimeout) as exc:
+        logger.warning(
+            "Checkpoint state read failed; retrying once: %s",
+            exc,
+            exc_info=True,
+        )
+
+    time.sleep(0.5)
+    try:
+        return active_graph.get_state(config)
+    except (OperationalError, PoolTimeout) as exc:
+        logger.exception("Checkpoint state read failed after retry")
+        raise CheckpointUnavailableError(
+            "Could not read conversation state from the checkpoint store."
+        ) from exc
+
 
 def create_travel_graph(checkpointer=None):
     """
@@ -74,7 +106,7 @@ def run_travel_agent(
 
     config = {"configurable": {"thread_id": thread_id}}
     active_graph = graph or travel_graph
-    snapshot = active_graph.get_state(config)
+    snapshot = _read_checkpoint_state(active_graph, config)
     if any(task.interrupts for task in snapshot.tasks):
         return active_graph.invoke(Command(resume=user_message), config=config)
 

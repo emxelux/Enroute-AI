@@ -1,13 +1,16 @@
 """
 Flight Sub-Agent - Handles flight search, selection, and booking.
 """
-from datetime import date
+from datetime import date, datetime
 import json
 import re
 from collections.abc import Mapping
+from typing_extensions import TypedDict
 
-from langchain_core.messages import HumanMessage, AIMessage
+from langchain.agents import create_agent
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langgraph.types import Command, interrupt
+from llm.extractor_llm import extract_llm
 from state import TravelState
 from tools.flight_tool import (
     build_passenger_for_booking,
@@ -16,8 +19,31 @@ from tools.flight_tool import (
 )
 
 
+class PassengerDetailsExtraction(TypedDict, total=False):
+    title: str | None
+    born_on: str | None
+    gender: str | None
+    gender_evidence: str | None
+
+
+PASSENGER_DETAILS_EXTRACTION_PROMPT = """Extract only the flight passenger details explicitly stated in the user's latest reply.
+
+Return:
+- title only if the user explicitly requests one of: mr, mrs, ms, miss, mstr
+- born_on as an ISO date (YYYY-MM-DD) only when the reply gives an unambiguous date of birth
+- gender as m for an explicit male/man statement, f for an explicit female/woman statement, or x for an explicit X/non-binary statement; also return gender_evidence as the exact words the user used to describe their own gender
+
+Do not infer gender or title from a person's name, pronouns, or any other detail. The gender evidence must be explicitly present in the reply and must directly describe the user, not another person. Do not treat a name as a booking name; the authenticated account supplies that separately. Leave any missing, ambiguous, or unsupported value out of the result. Do not invent or guess values."""
+
+passenger_details_extractor = create_agent(
+    model=extract_llm,
+    response_format=PassengerDetailsExtraction,
+)
+
+
 with open("prompts/flight_agent_prompt.md", "r") as f:
     FLIGHT_AGENT_PROMPT = f.read()
+
 
 def extract_flight_info_from_state(state: TravelState):
     """
@@ -120,6 +146,164 @@ def _parse_passenger_details(answer: object) -> dict[str, str]:
     return parsed
 
 
+def _normalize_extracted_passenger_details(
+    values: Mapping[str, object],
+) -> dict[str, str]:
+    normalized = {}
+    title = values.get("title")
+    if isinstance(title, str):
+        normalized["title"] = title.strip().casefold().rstrip(".")
+
+    born_on = values.get("born_on")
+    if isinstance(born_on, str):
+        normalized["born_on"] = born_on.strip()
+
+    gender = values.get("gender")
+    if isinstance(gender, str):
+        gender_value = gender.strip().casefold()
+        normalized["gender"] = {
+            "male": "m",
+            "man": "m",
+            "female": "f",
+            "woman": "f",
+            "non-binary": "x",
+            "nonbinary": "x",
+        }.get(gender_value, gender_value)
+    return normalized
+
+
+def _explicit_gender_code(evidence: str, allow_bare: bool = False) -> str | None:
+    value = evidence.strip().casefold().strip(" .,!?:;\"'")
+    direct_values = {
+        "m": "m",
+        "male": "m",
+        "man": "m",
+        "f": "f",
+        "female": "f",
+        "woman": "f",
+        "x": "x",
+        "non-binary": "x",
+        "nonbinary": "x",
+    }
+    if allow_bare and value in direct_values:
+        return direct_values[value]
+
+    match = re.search(
+        r"\b(?:i am|i['’]m|my gender is|i identify as)\s+"
+        r"(?:a\s+)?(?P<gender>male|man|female|woman|non[\s-]?binary|x)\b",
+        value,
+    )
+    if not match:
+        return None
+    return direct_values[match.group("gender").replace(" ", "-")]
+
+
+def _extract_explicit_passenger_details(
+    answer: str,
+    requested_fields: list[str] | None = None,
+) -> dict[str, str]:
+    extracted = {}
+    title_match = re.search(
+        r"\b(?:please use|use|my title is|i prefer|call me|i am|i['’]m|my name is)\s+"
+        r"(?:the title\s+)?(?P<title>mstr|mrs|miss|mr|ms)\b",
+        answer,
+        re.IGNORECASE,
+    )
+    if title_match:
+        extracted["title"] = title_match.group("title").casefold()
+    elif "title" in (requested_fields or []):
+        bare_title = re.fullmatch(
+            r"\s*(?P<title>mstr|mrs|miss|mr|ms)\.?\s*",
+            answer,
+            re.IGNORECASE,
+        )
+        if bare_title:
+            extracted["title"] = bare_title.group("title").casefold()
+
+    date_pattern = (
+        r"(?:\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]+\s*,?\s+\d{4}"
+        r"|[A-Za-z]+\s+\d{1,2}(?:st|nd|rd|th)?\s*,?\s+\d{4}"
+        r"|\d{4}-\d{2}-\d{2})"
+    )
+    birth_date = re.search(
+        rf"\b(?:born(?:\s+on)?|date of birth(?:\s+is)?|dob(?:\s+is)?)\s+"
+        rf"(?P<date>{date_pattern})",
+        answer,
+        re.IGNORECASE,
+    )
+    if birth_date:
+        value = re.sub(
+            r"(?<=\d)(?:st|nd|rd|th)\b",
+            "",
+            birth_date.group("date"),
+            flags=re.IGNORECASE,
+        ).replace(",", "")
+        for date_format in (
+            "%Y-%m-%d",
+            "%d %B %Y",
+            "%d %b %Y",
+            "%B %d %Y",
+            "%b %d %Y",
+        ):
+            try:
+                extracted["born_on"] = (
+                    datetime.strptime(value.strip(), date_format)
+                    .date()
+                    .isoformat()
+                )
+            except ValueError:
+                continue
+            break
+
+    gender = _explicit_gender_code(
+        answer,
+        allow_bare="gender" in (requested_fields or []),
+    )
+    if gender:
+        extracted["gender"] = gender
+    return extracted
+
+
+def extract_passenger_details(
+    answer: object,
+    requested_fields: list[str] | None = None,
+) -> dict[str, str]:
+    """Extract normalized booking fields from a natural-language HITL answer."""
+    parsed = _normalize_extracted_passenger_details(_parse_passenger_details(answer))
+    if not isinstance(answer, str) or not answer.strip():
+        return parsed
+    if not _invalid_passenger_detail_fields(parsed):
+        return parsed
+
+    result = passenger_details_extractor.invoke({
+        "messages": [
+            SystemMessage(content=PASSENGER_DETAILS_EXTRACTION_PROMPT),
+            HumanMessage(content=answer.strip()),
+        ],
+    })
+    extracted = result.get("structured_response")
+    if not isinstance(extracted, Mapping):
+        raise RuntimeError("Passenger detail extraction returned no structured response.")
+    normalized = _normalize_extracted_passenger_details(extracted)
+    if "gender" in normalized:
+        evidence = extracted.get("gender_evidence")
+        requested_gender = "gender" in (requested_fields or [])
+        if (
+            not isinstance(evidence, str)
+            or evidence.casefold() not in answer.casefold()
+            or _explicit_gender_code(
+                evidence,
+                allow_bare=requested_gender,
+            ) != normalized["gender"]
+        ):
+            normalized.pop("gender")
+    return {
+        **normalized,
+        **_extract_explicit_passenger_details(answer, requested_fields),
+        **parsed,
+    }
+
+
 def _invalid_passenger_detail_fields(details: dict) -> list[str]:
     invalid = []
     title = details.get("title")
@@ -141,6 +325,45 @@ def _invalid_passenger_detail_fields(details: dict) -> list[str]:
     if details.get("gender") not in {"m", "f", "x"}:
         invalid.append("gender")
     return invalid
+
+
+def _passenger_details_question(fields: list[str]) -> str:
+    labels = {
+        "title": "title",
+        "born_on": "date of birth",
+        "gender": "gender",
+    }
+    needed = [labels[field] for field in fields]
+    if needed == ["title"]:
+        return (
+            "What title would you like me to use for the booking? "
+            "For example, Mr, Mrs, Ms, Miss, or Mstr."
+        )
+    if needed == ["born_on"]:
+        return (
+            "What is your date of birth? You can give it naturally, "
+            "for example, December 13, 2002."
+        )
+    if needed == ["gender"]:
+        return (
+            "How do you describe your gender? Please state it explicitly; "
+            "I won't infer it from your name."
+        )
+    question = (
+        "To prepare the flight hold, please share your "
+        + ", ".join(needed)
+        + " in your own words."
+    )
+    if "title" in fields:
+        question += " For the title, choose Mr, Mrs, Ms, Miss, or Mstr."
+    if "born_on" in fields:
+        question += (
+            " You can give your date of birth naturally, "
+            "for example, December 13, 2002."
+        )
+    if "gender" in fields:
+        question += " Please state your gender explicitly; I won't infer it from your name."
+    return question
 
 
 def _order_summary(order: dict) -> dict:
@@ -315,24 +538,22 @@ def flight_hold_node(state: TravelState):
     details = dict(state.get("booking_details") or {})
     invalid_fields = _invalid_passenger_detail_fields(details)
     if invalid_fields:
+        question = _passenger_details_question(invalid_fields)
         answer = interrupt({
             "type": "flight_passenger_details",
-            "question": (
-                "To hold this flight, provide the adult passenger's title, birth date "
-                "(YYYY-MM-DD), and gender (m, f, or x). Use labeled fields, for example: "
-                "`title: ms; born_on: 1990-01-31; gender: f`."
-            ),
+            "question": question,
             "missing_fields": invalid_fields,
         })
-        details.update(_parse_passenger_details(answer))
+        details.update(extract_passenger_details(answer, invalid_fields))
         invalid_fields = _invalid_passenger_detail_fields(details)
         if invalid_fields:
+            question = _passenger_details_question(invalid_fields)
             return Command(
                 goto="flight_hold",
                 update={
                     "booking_details": details,
                     "messages": [AIMessage(
-                        content="Those passenger details were incomplete or invalid. Please provide all required fields in the requested format."
+                        content=question
                     )],
                 },
             )

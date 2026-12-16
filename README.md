@@ -201,7 +201,11 @@ The FastAPI application exposes these endpoints:
 | `GET /auth/me` | Return the authenticated user's profile |
 | `POST /travel/chat` | Send a message to the authenticated travel agent |
 
-Send `Authorization: Bearer <access_token>` to `/auth/me` and `/travel/chat`. A travel request accepts `message` and an optional `conversation_id`. When the response status is `needs_input`, send the user's answer with the same `conversation_id`; this resumes the paused LangGraph conversation. The flight flow presents offer IDs, accepts a selected offer ID, and then asks for title, birth date, and gender if needed. Current holds support one adult only (no children or infants). A hold is created without payment.
+Send `Authorization: Bearer <access_token>` to `/auth/me` and `/travel/chat`. A travel request accepts `message` and an optional `conversation_id`. When the response status is `needs_input`, send the user's answer with the same `conversation_id`; this resumes the paused LangGraph conversation. The flight flow presents offer IDs, accepts a selected offer ID, and then accepts passenger title, birth date, and explicitly stated gender in natural language. It asks a conversational follow-up for missing details and does not infer gender from the account name; the account profile remains the source of the passenger's name and contact details. Current holds support one adult only (no children or infants). A hold is created without payment.
+
+If a transient checkpoint database failure persists through one safe retry before the agent runs, `/travel/chat` returns HTTP 503. Retry the same message and `conversation_id`; the graph was not invoked for that failed request.
+
+Flight search waits up to 30 seconds for supplier results and returns up to five matching offers, sorted by price. It preserves the requested route, dates, and cabin; fewer than five are returned if fewer valid offers are available.
 
 Configure `DATABASE_URL` for PostgreSQL and `JWT_SECRET_KEY` (at least 32 random bytes), plus the existing model-provider credentials and `DUFFEL_ACCESS_TOKEN` for live flight search/holds. Apply the account migration and start the API with:
 
