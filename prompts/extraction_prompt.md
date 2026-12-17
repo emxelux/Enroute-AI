@@ -33,7 +33,7 @@
 
 12. If the user asks about an existing Hotelbeds reservation, set hotel_management_action to exactly "detail", "cancel", or "change" when applicable; otherwise null. Extract the booking reference exactly as supplied. Extract requested change hotel code, room code, and rate key only when explicitly supplied. Do not infer an existing booking reference.
 
-13. If the user asks about an existing flight reservation (Duffel), also set hotel_management_action to "cancel" or "change" and extract the flight booking reference as flight_booking_reference. Do not infer an existing booking reference.
+13. If the user asks about the status of an existing Duffel flight reservation, set flight_management_action to "status". If the user asks to see their saved flight history, set it to "history". Extract flight_booking_reference only when the user explicitly supplies it. Do not infer an existing booking reference. Flight cancellation and changes are not currently supported.
 
 14. For needs_flight, return boolean value not string value: `true` or `false` (lowercase), not `"true"` `"false"`.
 
@@ -59,6 +59,7 @@
   "flight_children": 0,
   "flight_infants": 0,
   "flight_booking_reference": null,
+  "flight_management_action": null,
   "hotel_location": "Seoul, South Korea",
   "hotel_check_in": "2026-10-27",
   "hotel_check_out": "2026-10-31",

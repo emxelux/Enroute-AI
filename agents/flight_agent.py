@@ -3,10 +3,20 @@ Flight Sub-Agent - Handles flight search, selection, and booking.
 """
 from datetime import date, datetime
 import json
+import logging
 import re
 from collections.abc import Mapping
+from requests.exceptions import RequestException
+from sqlalchemy.exc import SQLAlchemyError
 from typing_extensions import TypedDict
+from uuid import uuid4
 
+from Duffel.duffelpy import DuffelError
+from flight_tracking import (
+    FlightTrackingError,
+    HoldAlreadyInProgressError,
+    get_flight_tracking_repository,
+)
 from langchain.agents import create_agent
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langgraph.types import Command, interrupt
@@ -15,8 +25,11 @@ from state import TravelState
 from tools.flight_tool import (
     build_passenger_for_booking,
     book_flight,
+    get_flight_order,
     search_flight,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class PassengerDetailsExtraction(TypedDict, total=False):
@@ -86,7 +99,11 @@ def _missing_required_flight_fields(state: TravelState) -> list[str]:
 
 def _display_flight_options(flight_results: list[dict]) -> list[dict]:
     return [
-        {key: value for key, value in offer.items() if key != "passengers"}
+        {
+            key: value
+            for key, value in offer.items()
+            if key != "passengers" and not key.startswith("_")
+        }
         for offer in flight_results
     ]
 
@@ -385,6 +402,29 @@ def _order_summary(order: dict) -> dict:
     return {key: order[key] for key in keys if key in order}
 
 
+def _record_hold_failure(
+    repository,
+    *,
+    user_id: str,
+    tracking_id: str,
+    failure_kind: str,
+    provider_status_code: int | None = None,
+    uncertain: bool = False,
+) -> str:
+    try:
+        repository.mark_hold_failed(
+            user_id=user_id,
+            tracking_id=tracking_id,
+            failure_kind=failure_kind,
+            provider_status_code=provider_status_code,
+            uncertain=uncertain,
+        )
+    except SQLAlchemyError:
+        logger.exception("Could not persist flight hold failure")
+        return " I couldn't save this outcome to your flight tracking record."
+    return ""
+
+
 def flight_agent_node(state: TravelState):
     if not state.get("needs_flight"):
         return Command(goto="__end__")
@@ -435,31 +475,112 @@ def flight_agent_node(state: TravelState):
     if not all(isinstance(value, str) for value in (origin, destination, departure_date)):
         raise ValueError("Flight route and departure date were not validated.")
 
-    flight_results = search_flight(
-        origin_airport=origin.strip().upper(),
-        destination_airport=destination.strip().upper(),
-        cabin_class=state.get("flight_cabin_class") or "economy",
-        departure_date=departure_date.strip(),
-        return_date=state.get("flight_return_date"),
-        no_of_adult=state.get("flight_adults", 1),
-        no_of_children=state.get("flight_children", 0),
-    )
+    user_id = state.get("user_id")
+    if not isinstance(user_id, str) or not user_id:
+        raise ValueError("An authenticated user is required to track flight searches.")
+    tracking_id = state.get("flight_tracking_id") or str(uuid4())
+    repository = get_flight_tracking_repository()
+    search_details = {
+        "origin": origin.strip().upper(),
+        "destination": destination.strip().upper(),
+        "departure_date": departure_date.strip(),
+        "return_date": state.get("flight_return_date"),
+        "cabin_class": state.get("flight_cabin_class") or "economy",
+        "adult_count": state.get("flight_adults", 1),
+        "child_count": state.get("flight_children", 0),
+        "infant_count": state.get("flight_infants", 0),
+    }
+    tracking_warning = ""
+    try:
+        repository.record_event(
+            user_id=user_id,
+            tracking_id=tracking_id,
+            event_type="search_started",
+            details=search_details,
+        )
+    except SQLAlchemyError:
+        logger.exception("Could not persist flight search tracking")
+        tracking_warning = (
+            " Search analytics could not be saved; I will still show available options."
+        )
+
+    try:
+        flight_results = search_flight(
+            origin_airport=origin.strip().upper(),
+            destination_airport=destination.strip().upper(),
+            cabin_class=state.get("flight_cabin_class") or "economy",
+            departure_date=departure_date.strip(),
+            return_date=state.get("flight_return_date"),
+            no_of_adult=state.get("flight_adults", 1),
+            no_of_children=state.get("flight_children", 0),
+        )
+    except (DuffelError, RequestException) as exc:
+        failure_details: dict[str, str | int] = {
+            "failure_kind": "provider_error"
+        }
+        if isinstance(exc, DuffelError):
+            failure_details["provider_status_code"] = exc.status
+        else:
+            failure_details["failure_kind"] = "provider_network_error"
+        try:
+            repository.record_event(
+                user_id=user_id,
+                tracking_id=tracking_id,
+                event_type="search_failed",
+                details=failure_details,
+            )
+        except SQLAlchemyError:
+            logger.exception("Could not persist failed flight search")
+        raise
+
     if not flight_results:
+        try:
+            repository.record_event(
+                user_id=user_id,
+                tracking_id=tracking_id,
+                event_type="search_no_results",
+                details={"result_count": 0},
+            )
+        except SQLAlchemyError:
+            logger.exception("Could not persist empty flight search result")
+            tracking_warning += " I couldn't save this search outcome."
         return Command(
             goto="__end__",
             update={
+                "flight_tracking_id": tracking_id,
                 "flight_results": [],
                 "flight_search_complete": True,
-                "messages": [AIMessage(content="No flight options were found for that trip.")],
+                "messages": [AIMessage(
+                    content=(
+                        "No flight options were found for that trip."
+                        f"{tracking_warning}"
+                    )
+                )],
             },
         )
+    try:
+        repository.record_event(
+            user_id=user_id,
+            tracking_id=tracking_id,
+            event_type="search_completed",
+            details={"result_count": len(flight_results)},
+        )
+    except SQLAlchemyError:
+        logger.exception("Could not persist flight search results")
+        tracking_warning += " I couldn't save this search outcome."
     return Command(
         goto="flight_selection",
         update={
+            "flight_tracking_id": tracking_id,
             "flight_results": flight_results,
             "flight_search_complete": True,
             "messages": [
-                AIMessage(content=f"Found {len(flight_results)} flight options.")
+                AIMessage(
+                    content=(
+                        f"Found {len(flight_results)} flight options."
+                        f"{tracking_warning}"
+                    )
+                )
             ],
         },
     )
@@ -469,6 +590,13 @@ def flight_selection_node(state: TravelState):
     flight_results = state.get("flight_results") or []
     if not flight_results:
         return Command(goto="__end__")
+    user_id = state.get("user_id")
+    tracking_id = state.get("flight_tracking_id")
+    if not isinstance(user_id, str) or not user_id:
+        raise ValueError("An authenticated user is required to track flight selections.")
+    if not isinstance(tracking_id, str) or not tracking_id:
+        raise ValueError("The flight search has no tracking ID.")
+    repository = get_flight_tracking_repository()
 
     question = "Reply with the offer ID of the flight you want to hold."
     answer = interrupt({
@@ -481,6 +609,21 @@ def flight_selection_node(state: TravelState):
 
     selected_offer = _find_selected_offer(answer, flight_results)
     if selected_offer is None:
+        try:
+            repository.record_event(
+                user_id=user_id,
+                tracking_id=tracking_id,
+                event_type="offer_selection_rejected",
+                details={"reason": "offer_not_in_current_search"},
+            )
+        except SQLAlchemyError:
+            logger.exception("Could not persist rejected flight offer selection")
+            return Command(
+                goto="__end__",
+                update={"messages": [AIMessage(
+                    content="I couldn't save that selection attempt, so please restart the flight search."
+                )]},
+            )
         return Command(
             goto="flight_selection",
             update={
@@ -505,9 +648,25 @@ def flight_selection_node(state: TravelState):
             )]},
         )
 
+    try:
+        booking_id = repository.create_selected_booking(
+            user_id=user_id,
+            tracking_id=tracking_id,
+            offer=selected_offer,
+        )
+    except (FlightTrackingError, SQLAlchemyError, ValueError):
+        logger.exception("Could not persist selected flight")
+        return Command(
+            goto="__end__",
+            update={"messages": [AIMessage(
+                content="I couldn't save that flight selection, so I haven't placed a hold."
+            )]},
+        )
+
     return Command(
         goto="flight_hold",
         update={
+            "flight_booking_id": booking_id,
             "flight_selected": selected_offer,
             "messages": [
                 AIMessage(content="Flight selected. I need a few traveler details before placing the hold."),
@@ -573,12 +732,138 @@ def flight_hold_node(state: TravelState):
         offer_passengers[0],
         passenger_details,
     )
-    order = book_flight(
-        offer_id=selected_offer["offer_id"],
-        passengers=[passenger],
-        hold=True,
-    )
-    summary = _order_summary(order)
+    user_id = state.get("user_id")
+    tracking_id = state.get("flight_tracking_id")
+    if not isinstance(user_id, str) or not user_id:
+        raise ValueError("An authenticated user is required to place a tracked hold.")
+    if not isinstance(tracking_id, str) or not tracking_id:
+        raise ValueError("The selected flight has no tracking ID.")
+
+    repository = get_flight_tracking_repository()
+    try:
+        existing_booking = repository.begin_hold(
+            user_id=user_id,
+            tracking_id=tracking_id,
+        )
+    except HoldAlreadyInProgressError:
+        logger.warning("Refusing to submit a second flight hold for tracking ID %s", tracking_id)
+        return Command(
+            goto="__end__",
+            update={"messages": [AIMessage(
+                content=(
+                    "A hold attempt for this flight is already pending. "
+                    "I won't submit it again to avoid creating a duplicate hold."
+                )
+            )]},
+        )
+    except (FlightTrackingError, SQLAlchemyError):
+        logger.exception("Could not save pending flight hold")
+        return Command(
+            goto="__end__",
+            update={"messages": [AIMessage(
+                content="I couldn't save the pending hold record, so I did not place a hold."
+            )]},
+        )
+
+    persistence_warning = ""
+    already_held = existing_booking["status"] == "held"
+    if already_held:
+        order_id = existing_booking.get("provider_order_id")
+        if not order_id:
+            raise FlightTrackingError("A held flight is missing its provider order ID.")
+        summary = {
+            "id": order_id,
+            "booking_reference": existing_booking.get("booking_reference"),
+            "status": existing_booking.get("provider_status"),
+            "expires_at": (
+                existing_booking["hold_expires_at"].isoformat()
+                if existing_booking.get("hold_expires_at")
+                else None
+            ),
+        }
+    else:
+        try:
+            order = book_flight(
+                offer_id=selected_offer["offer_id"],
+                passengers=[passenger],
+                hold=True,
+                metadata={"flight_tracking_id": tracking_id},
+            )
+        except DuffelError as exc:
+            uncertain = exc.status >= 500
+            tracking_warning = _record_hold_failure(
+                repository,
+                user_id=user_id,
+                tracking_id=tracking_id,
+                failure_kind="duffel_error",
+                provider_status_code=exc.status,
+                uncertain=uncertain,
+            )
+            if uncertain:
+                content = (
+                    "I couldn't confirm whether the airline created the hold. "
+                    "I won't retry automatically to avoid a duplicate; please check the flight status."
+                    f"{tracking_warning}"
+                )
+            else:
+                content = (
+                    "Duffel rejected the hold request, so no hold was confirmed."
+                    f"{tracking_warning}"
+                )
+            return Command(goto="__end__", update={"messages": [AIMessage(content=content)]})
+        except RequestException:
+            logger.exception("Network failure while creating Duffel flight hold")
+            tracking_warning = _record_hold_failure(
+                repository,
+                user_id=user_id,
+                tracking_id=tracking_id,
+                failure_kind="provider_network_error",
+                uncertain=True,
+            )
+            return Command(
+                goto="__end__",
+                update={"messages": [AIMessage(
+                    content=(
+                        "I couldn't confirm whether the airline created the hold. "
+                        "I won't retry automatically to avoid a duplicate; please check the flight status."
+                        f"{tracking_warning}"
+                    )
+                )]},
+            )
+        try:
+            summary = _order_summary(order)
+        except ValueError:
+            logger.exception("Duffel returned an incomplete flight hold response")
+            tracking_warning = _record_hold_failure(
+                repository,
+                user_id=user_id,
+                tracking_id=tracking_id,
+                failure_kind="incomplete_provider_response",
+                uncertain=True,
+            )
+            return Command(
+                goto="__end__",
+                update={"messages": [AIMessage(
+                    content=(
+                        "The airline returned an incomplete hold response. "
+                        "A hold may exist, so I won't retry automatically; please check the flight status."
+                        f"{tracking_warning}"
+                    )
+                )]},
+            )
+        try:
+            repository.mark_hold_created(
+                user_id=user_id,
+                tracking_id=tracking_id,
+                order=summary,
+            )
+        except SQLAlchemyError:
+            logger.exception("Duffel created a hold but tracking update failed")
+            persistence_warning = (
+                " The hold was created, but I couldn't save its final tracking status; "
+                "it may need reconciliation."
+            )
+
     return Command(
         goto="__end__",
         update={
@@ -591,9 +876,93 @@ def flight_hold_node(state: TravelState):
             "user_profile": None,
             "messages": [AIMessage(
                 content=(
-                    "The flight has been placed on hold without payment. "
-                    f"Duffel order ID: {summary['id']}."
+                    (
+                        "This flight is already on hold without payment. "
+                        if already_held
+                        else "The flight has been placed on hold without payment. "
+                    )
+                    + f"Duffel order ID: {summary['id']}."
+                    + persistence_warning
                 )
             )],
         },
+    )
+
+
+def flight_status_node(state: TravelState):
+    user_id = state.get("user_id")
+    if not isinstance(user_id, str) or not user_id:
+        return Command(
+            goto="__end__",
+            update={"messages": [AIMessage(
+                content="Please sign in to look up your saved flight status."
+            )]},
+        )
+
+    action = state.get("flight_management_action") or "status"
+    booking_reference = state.get("flight_booking_reference")
+    repository = get_flight_tracking_repository()
+    try:
+        bookings = repository.list_user_bookings(
+            user_id=user_id,
+            booking_reference=booking_reference,
+            limit=5 if action == "history" else 1,
+        )
+    except SQLAlchemyError:
+        logger.exception("Could not read the user's flight tracking records")
+        return Command(
+            goto="__end__",
+            update={"messages": [AIMessage(
+                content="I couldn't access your saved flight records right now. Please try again."
+            )]},
+        )
+
+    if not bookings:
+        message = (
+            "I couldn't find a saved flight matching that booking reference."
+            if booking_reference
+            else "I couldn't find any saved flight bookings for your account."
+        )
+        return Command(goto="__end__", update={"messages": [AIMessage(content=message)]})
+
+    lines = []
+    for booking in bookings:
+        if action != "history" and booking.get("provider_order_id"):
+            try:
+                provider_order = get_flight_order(booking["provider_order_id"])
+            except (DuffelError, RequestException):
+                logger.exception("Could not refresh Duffel order status")
+                booking["refresh_error"] = True
+            else:
+                try:
+                    booking = repository.refresh_order_status(
+                        user_id=user_id,
+                        tracking_id=booking["tracking_id"],
+                        order=_order_summary(provider_order),
+                    )
+                except (SQLAlchemyError, ValueError):
+                    logger.exception("Could not persist refreshed Duffel order status")
+                    booking["refresh_error"] = True
+
+        route = f"{booking['flight_origin']} to {booking['flight_destination']}"
+        departure = booking["departure_at"].strftime("%Y-%m-%d %H:%M UTC")
+        status_text = booking.get("status", "unknown")
+        provider_status = booking.get("provider_status")
+        if provider_status:
+            status_text += f" (Duffel order: {provider_status})"
+        line = f"{route}, departing {departure}: {status_text}."
+        if booking.get("booking_reference"):
+            line += f" Booking reference: {booking['booking_reference']}."
+        if booking.get("status") in {"hold_pending", "hold_unknown"}:
+            line += (
+                " The hold outcome needs reconciliation; I won't submit it again automatically."
+            )
+        if booking.get("refresh_error"):
+            line += " I couldn't refresh the provider status; this is the last status saved."
+        lines.append(line)
+
+    prefix = "Your recent saved flights:\n" if action == "history" else "Flight status:\n"
+    return Command(
+        goto="__end__",
+        update={"messages": [AIMessage(content=prefix + "\n".join(lines))]},
     )

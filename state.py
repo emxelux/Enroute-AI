@@ -26,6 +26,10 @@ class TravelState(MessagesState):
     extracted_travel_info: Optional[Dict[str, Any]] = None
     flight_order: Optional[Dict[str, Any]] = None
     flight_hold_created: bool = False
+    flight_tracking_id: Optional[str] = None
+    flight_booking_id: Optional[str] = None
+    flight_management_action: Optional[str] = None
+    flight_booking_reference: Optional[str] = None
     flight_passengers: Optional[Dict[str, int]] = 1  # {"adults": 2, "children": 1}
     flight_results: Optional[List[Dict]] = None
     flight_selected: Optional[Dict] = None

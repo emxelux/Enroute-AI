@@ -147,7 +147,11 @@ def travel_chat(
     flight_options = None
     if flight_results is not None:
         flight_options = [
-            {key: value for key, value in offer.items() if key != "passengers"}
+            {
+                key: value
+                for key, value in offer.items()
+                if key != "passengers" and not key.startswith("_")
+            }
             for offer in flight_results
         ]
 

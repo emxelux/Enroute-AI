@@ -4,6 +4,7 @@ Classifies intent and routes to appropriate sub-agents.
 """
 import re
 from typing import Literal
+from uuid import uuid4
 from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
 from langgraph.types import Command
 from tools.date_tool import get_today_date
@@ -30,6 +31,7 @@ class FlightPassengerDetails(TypedDict, total=False):
     born_on: str
     gender: str
 
+
 class ExtractInfo(TypedDict):
     needs_flight: Annotated[bool, ..., "Check whether user needs flight"]
     needs_hotel: NeedHotel
@@ -43,6 +45,13 @@ class ExtractInfo(TypedDict):
     flight_infants: Annotated[int, ..., "Number of infants for the flight"]
     flight_passenger_details: NotRequired[FlightPassengerDetails]
     flight_booking_reference: NotRequired[Annotated[str, ..., "Flight booking reference if managing existing booking"]]
+    flight_management_action: NotRequired[
+        Annotated[
+            Literal["status", "history"] | None,
+            ...,
+            "Flight status/history action",
+        ]
+    ]
     hotel_location: Annotated[str, ..., "The location (city) of the hotel in the destination location"]
     hotel_check_in: Annotated[str, ..., "The check in date for hotel booking in YYYY-MM-DD format"]
     hotel_check_out: Annotated[str, ..., "The check out date for hotel booking in YYYY-MM-DD format"]
@@ -156,10 +165,32 @@ def supervisor_node(state: TravelState):
         state.get("user_profile"),
     )
     print(f"=========================================== \n  {travel_info} \n ==================================")
+    flight_management_action = _extracted_value(
+        travel_info.get("flight_management_action")
+    )
+    flight_booking_reference = _extracted_value(
+        travel_info.get("flight_booking_reference")
+    )
+    if (
+        flight_management_action in {"status", "history"}
+        or flight_booking_reference
+    ):
+        return Command(
+            goto="flight_status",
+            update={
+                "flight_management_action": (
+                    flight_management_action or "status"
+                ),
+                "flight_booking_reference": flight_booking_reference,
+            },
+        )
     if travel_info.get("needs_flight"):
         return Command(
             goto="flight_agent",
             update={
+                "flight_tracking_id": (
+                    state.get("flight_tracking_id") or str(uuid4())
+                ),
                 "extracted_travel_info": travel_info,
                 "booking_details": travel_info.get("flight_passenger_details"),
                 "needs_flight": travel_info.get("needs_flight"),

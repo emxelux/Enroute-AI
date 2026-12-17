@@ -15,6 +15,7 @@ from agents.flight_agent import (
     flight_agent_node,
     flight_hold_node,
     flight_selection_node,
+    flight_status_node,
 )
 
 logger = logging.getLogger(__name__)
@@ -60,6 +61,7 @@ def create_travel_graph(checkpointer=None):
     graph.add_node("flight_agent", flight_agent_node)
     graph.add_node("flight_selection", flight_selection_node)
     graph.add_node("flight_hold", flight_hold_node)
+    graph.add_node("flight_status", flight_status_node)
 
     graph.add_edge(START, "supervisor")
     # Compile with checkpointer
@@ -130,6 +132,10 @@ def run_travel_agent(
         "flight_selected": None,
         "flight_order": None,
         "flight_hold_created": False,
+        "flight_tracking_id": None,
+        "flight_booking_id": None,
+        "flight_management_action": None,
+        "flight_booking_reference": None,
         "booking_details": None,
         "booking_confirmed": False,
         "booking_complete": False,

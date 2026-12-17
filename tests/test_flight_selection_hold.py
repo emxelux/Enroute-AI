@@ -1,6 +1,8 @@
 from datetime import date, timedelta
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+from sqlalchemy.exc import SQLAlchemyError
 
 from agents import flight_agent, graph as graph_module, supervisor
 
@@ -145,6 +147,9 @@ class PassengerDetailsExtractionTests(unittest.TestCase):
 class FlightSelectionHoldTests(unittest.TestCase):
     def setUp(self) -> None:
         self.graph = graph_module.create_travel_graph()
+        self.tracking_repository = Mock()
+        self.tracking_repository.create_selected_booking.return_value = "booking-123"
+        self.tracking_repository.begin_hold.return_value = {"status": "hold_pending"}
         self.profile = {
             "given_name": "Avery",
             "family_name": "Example",
@@ -186,6 +191,19 @@ class FlightSelectionHoldTests(unittest.TestCase):
             graph=self.graph,
         )
 
+    def test_display_options_hide_internal_and_passenger_fields(self) -> None:
+        options = flight_agent._display_flight_options([{
+            "offer_id": "offer-123",
+            "_departure_timezone": "America/Los_Angeles",
+            "is_changeable": True,
+            "passengers": [{"id": "passenger-1"}],
+        }])
+
+        self.assertEqual(options, [{
+            "offer_id": "offer-123",
+            "is_changeable": True,
+        }])
+
     def test_select_offer_then_hold_with_user_profile(self) -> None:
         order = {
             "id": "order-123",
@@ -200,6 +218,11 @@ class FlightSelectionHoldTests(unittest.TestCase):
             patch.object(supervisor, "classify_travel_query", return_value=True),
             patch.object(supervisor, "extract_travel_info", return_value=self.flight_info),
             patch.object(flight_agent, "search_flight", return_value=self.offers),
+            patch.object(
+                flight_agent,
+                "get_flight_tracking_repository",
+                return_value=self.tracking_repository,
+            ),
             patch.object(
                 flight_agent,
                 "extract_passenger_details",
@@ -258,12 +281,23 @@ class FlightSelectionHoldTests(unittest.TestCase):
                 "phone_number": "+14155550123",
             }],
             hold=True,
+            metadata={"flight_tracking_id": searched["flight_tracking_id"]},
         )
         self.assertTrue(held["flight_hold_created"])
         self.assertFalse(held["booking_complete"])
         self.assertEqual(held["flight_order"]["id"], "order-123")
         self.assertNotIn("passengers", held["flight_order"])
         self.assertIsNone(held["user_profile"])
+        self.tracking_repository.create_selected_booking.assert_called_once_with(
+            user_id="user-1",
+            tracking_id=searched["flight_tracking_id"],
+            offer=self.offers[0],
+        )
+        self.tracking_repository.begin_hold.assert_called_once_with(
+            user_id="user-1",
+            tracking_id=searched["flight_tracking_id"],
+        )
+        self.tracking_repository.mark_hold_created.assert_called_once()
 
     def test_missing_gender_is_requested_without_inference_from_name(self) -> None:
         order = {"id": "order-456", "type": "hold"}
@@ -271,6 +305,11 @@ class FlightSelectionHoldTests(unittest.TestCase):
             patch.object(supervisor, "classify_travel_query", return_value=True),
             patch.object(supervisor, "extract_travel_info", return_value=self.flight_info),
             patch.object(flight_agent, "search_flight", return_value=self.offers),
+            patch.object(
+                flight_agent,
+                "get_flight_tracking_repository",
+                return_value=self.tracking_repository,
+            ),
             patch.object(
                 flight_agent,
                 "extract_passenger_details",
@@ -309,6 +348,11 @@ class FlightSelectionHoldTests(unittest.TestCase):
             patch.object(supervisor, "classify_travel_query", return_value=True),
             patch.object(supervisor, "extract_travel_info", return_value=self.flight_info),
             patch.object(flight_agent, "search_flight", return_value=self.offers),
+            patch.object(
+                flight_agent,
+                "get_flight_tracking_repository",
+                return_value=self.tracking_repository,
+            ),
             patch.object(
                 flight_agent.passenger_details_extractor,
                 "invoke",
@@ -370,6 +414,36 @@ class FlightSelectionHoldTests(unittest.TestCase):
 
         search.assert_not_called()
         self.assertIn("infants", result["messages"][-1].content)
+
+    def test_database_failure_prevents_provider_hold(self) -> None:
+        self.tracking_repository.begin_hold.side_effect = SQLAlchemyError(
+            "database unavailable"
+        )
+        state = {
+            "flight_selected": self.offers[0],
+            "flight_tracking_id": "tracking-1",
+            "flight_booking_id": "booking-1",
+            "user_id": "user-1",
+            "user_profile": self.profile,
+            "booking_details": {
+                "title": "ms",
+                "born_on": "2002-12-13",
+                "gender": "f",
+            },
+        }
+
+        with (
+            patch.object(
+                flight_agent,
+                "get_flight_tracking_repository",
+                return_value=self.tracking_repository,
+            ),
+            patch.object(flight_agent, "book_flight") as book,
+        ):
+            result = flight_agent.flight_hold_node(state)
+
+        book.assert_not_called()
+        self.assertIn("did not place a hold", result.update["messages"][0].content)
 
 
 if __name__ == "__main__":

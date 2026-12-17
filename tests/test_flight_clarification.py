@@ -1,7 +1,8 @@
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from langchain_core.messages import HumanMessage
+from sqlalchemy.exc import SQLAlchemyError
 
 from agents import flight_agent, graph as graph_module, supervisor
 
@@ -27,6 +28,7 @@ def _flight_info(**overrides):
 class FlightClarificationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.graph = graph_module.create_travel_graph()
+        self.tracking_repository = Mock()
 
     def _invoke_initial_request(
         self,
@@ -37,6 +39,7 @@ class FlightClarificationTests(unittest.TestCase):
         return self.graph.invoke(
             {
                 "messages": [HumanMessage(content=message)],
+                "user_id": "test-user",
                 "user_profile": user_profile,
             },
             config={"configurable": {"thread_id": thread_id}},
@@ -53,6 +56,11 @@ class FlightClarificationTests(unittest.TestCase):
                 flight_children=None,
             )),
             patch.object(flight_agent, "search_flight", return_value=offers) as search,
+            patch.object(
+                flight_agent,
+                "get_flight_tracking_repository",
+                return_value=self.tracking_repository,
+            ),
         ):
             result = self._invoke_initial_request(
                 "complete-request", "Fly from Los Angeles to New York on January 15"
@@ -73,6 +81,69 @@ class FlightClarificationTests(unittest.TestCase):
         self.assertEqual(
             result["__interrupt__"][0].value["type"],
             "flight_offer_selection",
+        )
+        self.assertEqual(
+            [
+                call.kwargs["event_type"]
+                for call in self.tracking_repository.record_event.call_args_list
+            ],
+            ["search_started", "search_completed"],
+        )
+
+    def test_empty_search_persists_no_results(self) -> None:
+        with (
+            patch.object(supervisor, "classify_travel_query", return_value=True),
+            patch.object(supervisor, "extract_travel_info", return_value=_flight_info()),
+            patch.object(flight_agent, "search_flight", return_value=[]),
+            patch.object(
+                flight_agent,
+                "get_flight_tracking_repository",
+                return_value=self.tracking_repository,
+            ),
+        ):
+            result = self._invoke_initial_request(
+                "empty-search", "Fly from Los Angeles to New York on January 15"
+            )
+
+        self.assertTrue(result["flight_search_complete"])
+        self.assertEqual(result["flight_results"], [])
+        self.assertEqual(
+            [
+                call.kwargs["event_type"]
+                for call in self.tracking_repository.record_event.call_args_list
+            ],
+            ["search_started", "search_no_results"],
+        )
+
+    def test_search_continues_when_search_event_cannot_be_saved(self) -> None:
+        self.tracking_repository.record_event.side_effect = [
+            SQLAlchemyError("database unavailable"),
+            None,
+        ]
+        offers = [{"offer_id": "offer-1"}]
+        with (
+            patch.object(supervisor, "classify_travel_query", return_value=True),
+            patch.object(supervisor, "extract_travel_info", return_value=_flight_info()),
+            patch.object(flight_agent, "search_flight", return_value=offers) as search,
+            patch.object(
+                flight_agent,
+                "get_flight_tracking_repository",
+                return_value=self.tracking_repository,
+            ),
+        ):
+            result = self._invoke_initial_request(
+                "tracking-write-failure",
+                "Fly from Los Angeles to New York on January 15",
+            )
+
+        search.assert_called_once()
+        self.assertEqual(
+            result["__interrupt__"][0].value["type"],
+            "flight_offer_selection",
+        )
+        self.assertIn(
+            "Search analytics could not be saved",
+            result["messages"][-1].content,
         )
 
     def test_missing_required_details_interrupt_together_before_search(self) -> None:
@@ -107,6 +178,11 @@ class FlightClarificationTests(unittest.TestCase):
             patch.object(supervisor, "classify_travel_query", return_value=True),
             patch.object(supervisor, "extract_travel_info", side_effect=extracted) as extract,
             patch.object(flight_agent, "search_flight", return_value=[{"offer_id": "offer-2"}]) as search,
+            patch.object(
+                flight_agent,
+                "get_flight_tracking_repository",
+                return_value=self.tracking_repository,
+            ),
             patch.object(graph_module, "travel_graph", self.graph),
         ):
             first = self._invoke_initial_request(

@@ -28,6 +28,8 @@ def _compact_offer(offer: dict, offer_request_passengers: list[dict] | None = No
             or first_segment.get("marketing_carrier")
             or {}
         )
+        first_origin = first_segment.get("origin") or {}
+        last_destination = last_segment.get("destination") or {}
 
         slices.append({
             "slice_id": flight_slice.get("id"),
@@ -41,6 +43,12 @@ def _compact_offer(offer: dict, offer_request_passengers: list[dict] | None = No
             },
             "departure": first_segment.get("departing_at"),
             "arrival": last_segment.get("arriving_at"),
+            "_departure_timezone": (
+                first_origin.get("time_zone") or origin.get("time_zone")
+            ),
+            "_arrival_timezone": (
+                last_destination.get("time_zone") or destination.get("time_zone")
+            ),
             "stops": max(
                 len(segments) - 1,
                 sum(len(segment.get("stops", [])) for segment in segments),
@@ -53,6 +61,17 @@ def _compact_offer(offer: dict, offer_request_passengers: list[dict] | None = No
             ],
         })
 
+    conditions = offer.get("conditions") or {}
+    change_condition = (
+        conditions.get("change_before_departure")
+        if isinstance(conditions, dict)
+        else None
+    )
+    is_changeable = (
+        change_condition.get("allowed") is True
+        if isinstance(change_condition, dict)
+        else False
+    )
     trip_type = {
         1: "one-way",
         2: "round-trip",
@@ -65,6 +84,7 @@ def _compact_offer(offer: dict, offer_request_passengers: list[dict] | None = No
         "total_currency": offer.get("total_currency"),
         "trip_type": trip_type,
         "slices": slices,
+        "is_changeable": is_changeable,
     }
     if offer_request_passengers:
         result["passengers"] = offer_request_passengers
@@ -152,6 +172,7 @@ def book_flight(
     payments: list[dict] | None = None,
     hold: bool = True,
     services: list[dict] | None = None,
+    metadata: dict | None = None,
 ) -> dict:
     """
     Book a flight offer using Duffel's order creation API (API v2).
@@ -175,6 +196,7 @@ def book_flight(
             - three_d_secure_session_id: Required for card payments
         hold: If True, creates a hold order (no payment required). If False, creates instant order requiring payment.
         services: Optional ancillary services [{id, quantity}]
+        metadata: Optional non-sensitive metadata attached to the provider order.
 
     Returns:
         Order details including booking reference, tickets, etc.
@@ -188,9 +210,15 @@ def book_flight(
         payments=payments,
         services=services,
         hold=hold,
+        metadata=metadata,
     )
 
     return order_request
+
+
+def get_flight_order(order_id: str) -> dict:
+    """Fetch the current Duffel order state for an existing flight booking."""
+    return Duffel().get_order(order_id)
 
 
 def build_passenger_for_booking(
