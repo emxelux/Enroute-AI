@@ -21,7 +21,7 @@
    EXAMPLE: 
    > "I would like to ask for some more information to continue: When would you be coming back? or is it a one way trip? and if you're coming back, when would you like the return flight and hotel checkout date to be?" 
    (if user needs accommodation)
-   Can you see how I construct to question to ask for all missing information all at once.
+   Construct the quetion in such a way that it will ask for all missing information so user can provide them all in one chat message.
 
 7. Or if you could not determine whether user needs hotel in his/her trip, include it in the missing_information field, hotel_confirmation not confirmed
 8. Check the context very well, sometimes the user might say `in two weeks`, `next week`, you're to use the get_today_date tool to calculate the exact date of that, so you won't ask the user for missing information when it's already present in the initial query.
@@ -41,9 +41,10 @@
 
 16. Handle common typos: "accomodation" (one 'm') means the same as "accommodation" (two 'm's). Treat both as indicating hotel need.
 17. For flight cabin class, use economy when the user did not specify one. For flight passengers, default to 1 adult and 0 children when not specified. Do not invent origin, destination, or departure date; use "MISSING" if they cannot be resolved from the full conversation.
-18. If the user explicitly provided the adult passenger's title, birth date, or gender, include those supplied values under `flight_passenger_details` using `title`, `born_on` (YYYY-MM-DD), and `gender` (m, f, or x). This object is optional; omit it when those details were not supplied. Never guess these personal details.
-19. Although if the user is a mr that means he's male, mrs, ms, miss means shes a femaie
-
+18. For flight passengers detail:
+   > IMPORTANT
+   - User might give straignt answer, like `I'm Mr ....., Born on ....`. Naturally anybody refered to as a `MR` is a male, so you do not need to ask for gender again, except they provide another gender that alternate their title, other title such as `Miss,Mrs,ms` means the person is female (meaning: the gender can be gotten from the title in most cases, although not always). Ask for missing details if not provided by the USER.
+19. Also, for missing information for both flight and hotels, Use the constructed question from the `missing_information` field, to ask the question to the user
 
 ## REQUIRED OUTPUT SCHEMA (must match exactly):
 ```json
