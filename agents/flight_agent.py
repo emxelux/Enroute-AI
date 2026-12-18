@@ -790,6 +790,12 @@ def flight_hold_node(state: TravelState):
                 metadata={"flight_tracking_id": tracking_id},
             )
         except DuffelError as exc:
+            logger.error(
+                "Duffel hold request rejected. Status: %s, Request ID: %s, Errors: %s",
+                exc.status,
+                exc.request_id,
+                exc.errors,
+            )
             uncertain = exc.status >= 500
             tracking_warning = _record_hold_failure(
                 repository,
@@ -807,7 +813,8 @@ def flight_hold_node(state: TravelState):
                 )
             else:
                 content = (
-                    "Duffel rejected the hold request, so no hold was confirmed."
+                    "Duffel rejected the hold request, so no hold was confirmed. "
+                    "(Error detail logged to server)."
                     f"{tracking_warning}"
                 )
             return Command(goto="__end__", update={"messages": [AIMessage(content=content)]})
